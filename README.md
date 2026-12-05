@@ -1,58 +1,31 @@
-﻿# Codex Startup Animation for Windows
+# Codex Startup Animation for Windows
 
-给 Microsoft Store 版 Codex 添加启动动画和应用内图片背景。基于已验证的便携运行时（`CodexStartup.exe` + MSIX 官方激活），支持更换头像、背景和文字，背景支持大图与 GIF。
-
-这是非官方项目，官方应用需要另行安装。
+为 Microsoft Store 版 ChatGPT / Codex 添加红瞳启动动画和应用内循环壁纸。开场默认显示「你好，leon」。动画约 14 秒，可按 Esc 跳过。项目由社区维护，需另行安装官方应用。
 
 ## 安装
 
-适用于 Windows 10/11、Microsoft Store 版 `OpenAI.Codex`。无需管理员权限，无需单独安装 Node.js。
+1. 安装并至少打开一次 Microsoft Store 版 ChatGPT / Codex。
+2. 在本仓库点击 **Code → Download ZIP**，解压到准备长期保留的目录。
+3. 双击 **install.cmd**。它使用 Windows 自带的 PowerShell 5.1，从仓库里的 C# 源码编译隐藏控制台的启动器，并创建两个桌面快捷方式。普通用户即可安装。
+4. 从系统托盘完全退出 ChatGPT / Codex，再点击桌面的 **Codex Animation**。应用已打开时，快捷方式会切回该窗口。启动动画会在冷启动时播放。
 
-用下面任一方式取得代码：
+| 桌面入口 | 用途 |
+| --- | --- |
+| **Codex Animation** | 打开官方应用并播放开场 |
+| **Codex Image Settings** | 打开图片、问候词、字幕和壁纸强度设置 |
 
-**git clone**
+窗口内也可以按 **Ctrl+Alt+B** 打开设置。侧栏底部的「启动动画」开关会记住你的选择，在下次启动时生效。壁纸默认显示强度为 42%，适配应用的深色和浅色主题。
 
-```powershell
-git clone https://github.com/seetimee/codex-startup-animation-windows.git
-cd codex-startup-animation-windows
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-```
+## 素材和自定义
 
-先确认当前目录里能看到 `CodexStartup.exe`。如果提示 `install.ps1` 不存在，说明还在解压目录的上一层，需要再进入仓库文件夹。也可以直接双击仓库根目录的 `install.cmd`。
+仓库附带红瞳头像、静态背景、动画背景、线稿数据和默认开场视频。图片设置支持 PNG、JPEG、WebP，背景还支持 GIF，单张上限为 80 MB。自定义图片或文字时，开场由应用实时绘制。设置保存在本机。
 
-**GitHub 压缩包**
+需要在浏览器里独立查看开场时，可打开 **index.html**。这是带播放控制条的独立预览入口。
 
-1. 打开仓库页面，点击 **Code → Download ZIP**，解压到一个固定目录。
-2. 进入解压出来的、里面有 `CodexStartup.exe` 的那一层，打开 PowerShell，运行：
+## 兼容与移除
 
-   ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-   ```
+项目面向 Windows 10/11。需有官方应用携带的 Node.js，或在 PATH 安装支持原生 WebSocket 的 Node.js。当前版本已在 Windows 11 上测试。官方应用升级后，依赖具体窗口结构的优化会按版本自动回退。
 
-安装会在桌面创建两个快捷方式，都指向本仓库的 `CodexStartup.exe`：
+启动器通过 Windows 的 MSIX 接口启动官方应用，再用本机回环连接接入本次启动的进程。日志在 **%LOCALAPPDATA%\CodexStartupWindows\launcher.log**。要停用时，从托盘退出应用，再使用官方快捷方式重新启动。你也可以移除本项目创建的两个桌面快捷方式。移动项目目录后，可重新运行 **install.cmd** 更新快捷方式。
 
-- **Codex Animation**：启动动画
-- **Codex Image Settings**：打开图片设置
-
-不要用官方 Codex 的开始菜单、任务栏或桌面图标。官方入口没有动画。项目文件夹需要保留；移动后请重新运行安装脚本。
-
-## 使用
-
-1. 先安装 Microsoft Store 版官方 Codex。
-2. 从托盘完全退出 Codex。
-3. 打开桌面 **Codex Animation**，或双击 `CodexStartup.exe`。
-4. 换图片：桌面 **Codex Image Settings**，或主窗口 `Ctrl+Alt+B`。
-
-头像支持 PNG、JPEG、WebP；背景还可以使用 GIF，单张不超过 80 MB。GIF 保存后继续循环，线稿取其中一帧。设置保存在本机，不会上传。
-
-## 常见问题
-
-**直接点官方图标没有动画：** 官方快捷方式不能用来开启动画。请用桌面上的 **Codex Animation**，或双击本仓库的 `CodexStartup.exe`。没有这个快捷方式时，在仓库根目录运行 `install.ps1`，它会创建到桌面。
-
-**提示应用正在运行：** 从托盘完全退出 Codex 后，再用动画入口打开。
-
-**想停用：** 完全退出 Codex，之后使用官方入口打开。删除本项目的两个快捷方式即可。
-
-日志：`%LOCALAPPDATA%\CodexStartupWindows\launcher.log`。
-
-给其他 agent 的安装说明见 [SKILL.md](SKILL.md)。来源见 [references.md](references.md)。
+源代码和素材的来源及授权范围见 [来源说明](references.md)。

@@ -8,6 +8,43 @@ $logFile=Join-Path $logDirectory 'launcher.log'
 $lock=[Threading.Mutex]::new($false,'Local\CodexStartupWindowsLauncher')
 $locked=$false
 function Write-Log([string]$text){Add-Content -LiteralPath $logFile -Value ((Get-Date -Format s)+' '+$text) -Encoding UTF8}
+
+function Get-ExistingCodex([string]$Executable,[string]$UserSid,[string]$Profile){
+    $serverExe=Join-Path (Split-Path $Executable -Parent) 'resources\codex.exe'
+    $wait=[Diagnostics.Stopwatch]::StartNew()
+    $logged=$false
+    while($true){
+        $processes=@(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe' OR Name='codex.exe'")
+        $main=$processes | Where-Object {
+            $_.ExecutablePath -eq $Executable -and $_.CommandLine -notmatch '--type=' -and
+            $(if($Profile){$_.CommandLine -like ('*'+$Profile+'*')}else{$_.CommandLine -notmatch '--user-data-dir='})
+        } | Where-Object {
+            try{(Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction Stop).Sid -eq $UserSid}catch{$false}
+        } | Select-Object -First 1
+        if(-not $main -or $Profile){return $main}
+
+        # During shutdown Electron can accept an activation after removing its
+        # local host. Only reuse the default instance while its local backend lives.
+        $childIds=@($processes | Where-Object ParentProcessId -eq $main.ProcessId | ForEach-Object ProcessId)
+        $server=$processes | Where-Object {
+            $_.ExecutablePath -eq $serverExe -and $_.CommandLine -match '\sapp-server(?:\s|$)' -and
+            ($_.ParentProcessId -eq $main.ProcessId -or $_.ParentProcessId -in $childIds)
+        } | Select-Object -First 1
+        $window=Get-Process -Id $main.ProcessId -ErrorAction SilentlyContinue
+        if($server -and $window -and $window.Responding -and ($window.MainWindowHandle -ne [IntPtr]::Zero -or $wait.Elapsed.TotalSeconds -ge 6)){
+            return $main
+        }
+        if(-not $logged){
+            Write-Log ('Waiting for the official instance to become ready or finish closing; pid='+$main.ProcessId)
+            $logged=$true
+        }
+        if($wait.Elapsed.TotalSeconds -ge 12){
+            throw 'Codex 正在启动、退出或本地服务尚未就绪。请关闭旧窗口或从托盘退出，再打开桌面 ChatGPT。'
+        }
+        Start-Sleep -Milliseconds 350
+    }
+}
+
 try{
     try{$locked=$lock.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true}
     if(-not $locked){exit 0}
@@ -43,11 +80,7 @@ try{
     }
     if(-not $node){throw '找不到可执行的 Node。WindowsApps 内官方 node 可能因包权限无法外调；请确认已打开过官方 Codex，或本机 PATH 已有 node。'}
     $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $processes=@(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" | Where-Object {$_.ExecutablePath -eq $executable -and $_.CommandLine -notmatch '--type='})
-    $existing=$processes | Where-Object {
-        if($ProfileDirectory){$_.CommandLine -like ('*'+$ProfileDirectory+'*')}
-        else{$_.CommandLine -notmatch '--user-data-dir='}
-    } | Where-Object {(Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $sid} | Select-Object -First 1
+    $existing=Get-ExistingCodex -Executable $executable -UserSid $sid -Profile $ProfileDirectory
     if($existing){
         if($OpenSettings){
             $sessionPath=Join-Path $logDirectory 'session.json'
