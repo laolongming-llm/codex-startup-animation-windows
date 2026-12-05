@@ -1,4 +1,6 @@
 #Requires -Version 5.1
+param([switch]$Restore)
+
 $ErrorActionPreference = 'Stop'
 
 function Move-CodexStartupFile([string]$Staged, [string]$Destination) {
@@ -24,41 +26,112 @@ function Build-CodexStartupLauncher([string]$Root) {
     return $target
 }
 
-function Install-CodexStartupShortcuts([string]$Root, [string]$Desktop) {
-    $shell = New-Object -ComObject WScript.Shell
-    $launcher = Join-Path $Root 'CodexStartup.exe'
-    $icon = Join-Path $Root 'assets\windows-codex.ico'
-    $shortcuts = [ordered]@{
-        'Codex Animation'      = ''
-        'Codex Image Settings' = '--settings'
-    }
-    $marker = 'Codex Startup Animation for Windows'
+function Test-CodexManagedShortcut($Shortcut) {
+    return $Shortcut.Description -eq 'Codex Startup Animation for Windows (ChatGPT)' -and
+        [IO.Path]::GetFileName($Shortcut.TargetPath) -eq 'CodexStartup.exe' -and
+        -not $Shortcut.Arguments
+}
 
-    foreach ($name in $shortcuts.Keys) {
+function Test-OfficialCodexShortcut($Shortcut, [string]$Path, $Package) {
+    $executable = Join-Path $Package.InstallLocation 'app\ChatGPT.exe'
+    $appId = $Package.PackageFamilyName + '!App'
+    if (-not $Shortcut.Arguments -and
+        ($Shortcut.TargetPath -eq $executable -or $Shortcut.TargetPath -eq "shell:AppsFolder\$appId")) {
+        return $true
+    }
+    if ($Shortcut.TargetPath -eq (Join-Path $env:SystemRoot 'explorer.exe') -and
+        $Shortcut.Arguments.Trim().Trim('"') -eq "shell:AppsFolder\$appId") {
+        return $true
+    }
+    if ($Shortcut.TargetPath -or $Shortcut.Arguments) { return $false }
+    $folder = (New-Object -ComObject Shell.Application).NameSpace((Split-Path -Parent $Path))
+    $item = if ($folder) { $folder.ParseName([IO.Path]::GetFileName($Path)) }
+    if (-not $item) { return $false }
+    $parsingPath = $item.ExtendedProperty('System.Link.TargetParsingPath')
+    return $parsingPath -eq $appId -or $parsingPath -eq "shell:AppsFolder\$appId"
+}
+
+function Remove-LegacyCodexShortcuts($Shell, [string]$Desktop) {
+    $legacy = @{ 'Codex Animation' = ''; 'Codex Image Settings' = '--settings' }
+    foreach ($name in $legacy.Keys) {
         $path = Join-Path $Desktop ($name + '.lnk')
         if (-not [IO.File]::Exists($path)) { continue }
-        $shortcut = $shell.CreateShortcut($path)
-        $sameLauncher = $shortcut.TargetPath -eq $launcher -and $shortcut.Arguments -eq $shortcuts[$name]
-        if (-not $sameLauncher -and $shortcut.Description -ne $marker) {
-            throw "A different app already uses this desktop shortcut: $path"
+        $shortcut = $Shell.CreateShortcut($path)
+        if ($shortcut.Description -eq 'Codex Startup Animation for Windows' -and
+            [IO.Path]::GetFileName($shortcut.TargetPath) -eq 'CodexStartup.exe' -and
+            $shortcut.Arguments -eq $legacy[$name]) {
+            [IO.File]::Delete($path)
         }
     }
+}
 
-    foreach ($name in $shortcuts.Keys) {
-        $path = Join-Path $Desktop ($name + '.lnk')
-        $staged = Join-Path $Desktop ('.codex-startup-' + [Guid]::NewGuid().ToString('N') + '.lnk')
+function Install-CodexStartupShortcut([string]$Root, [string]$Desktop, $Package, [string]$BackupDirectory) {
+    $shell = New-Object -ComObject WScript.Shell
+    $launcher = Join-Path $Root 'CodexStartup.exe'
+    $path = Join-Path $Desktop 'ChatGPT.lnk'
+    $officialPath = Join-Path $Package.InstallLocation 'app\ChatGPT.exe'
+    $icon = $officialPath + ',0'
+    $backupOriginal = $false
+    if ([IO.File]::Exists($path)) {
+        $original = $shell.CreateShortcut($path)
+        if (-not (Test-CodexManagedShortcut $original)) {
+            if (-not (Test-OfficialCodexShortcut $original $path $Package)) {
+                throw "This shortcut does not point to the official ChatGPT app: $path"
+            }
+            $backupOriginal = $true
+        }
+        if ($original.IconLocation -and $original.IconLocation -notmatch '^\s*,') {
+            $icon = $original.IconLocation
+        }
+    } elseif ([IO.File]::Exists((Join-Path $Desktop 'ChatGPT.url'))) {
+        throw 'The desktop already has an Internet shortcut named ChatGPT. Rename it before installing.'
+    }
+
+    $staged = Join-Path $Desktop ('.codex-startup-' + [Guid]::NewGuid().ToString('N') + '.lnk')
+    try {
+        $shortcut = $shell.CreateShortcut($staged)
+        $shortcut.TargetPath = $launcher
+        $shortcut.Arguments = ''
+        $shortcut.WorkingDirectory = $Root
+        $shortcut.Description = 'Codex Startup Animation for Windows (ChatGPT)'
+        $shortcut.IconLocation = $icon
+        $shortcut.Save()
+        if ($backupOriginal) {
+            [IO.Directory]::CreateDirectory($BackupDirectory) | Out-Null
+            $backup = Join-Path $BackupDirectory 'ChatGPT.lnk'
+            $backupStage = Join-Path $BackupDirectory ([Guid]::NewGuid().ToString('N') + '.lnk')
+            try {
+                [IO.File]::Copy($path, $backupStage)
+                Move-CodexStartupFile $backupStage $backup
+            } finally {
+                if ([IO.File]::Exists($backupStage)) { [IO.File]::Delete($backupStage) }
+            }
+        }
+        Move-CodexStartupFile $staged $path
+    } finally {
+        if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) }
+    }
+    Remove-LegacyCodexShortcuts $shell $Desktop
+}
+
+function Restore-CodexStartupShortcut([string]$Desktop, [string]$BackupDirectory) {
+    $path = Join-Path $Desktop 'ChatGPT.lnk'
+    $backup = Join-Path $BackupDirectory 'ChatGPT.lnk'
+    if ([IO.File]::Exists($path)) {
+        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+        if (-not (Test-CodexManagedShortcut $shortcut)) { return }
+    }
+    if ([IO.File]::Exists($backup)) {
+        $staged = Join-Path $Desktop ('.codex-restore-' + [Guid]::NewGuid().ToString('N') + '.lnk')
         try {
-            $shortcut = $shell.CreateShortcut($staged)
-            $shortcut.TargetPath = $launcher
-            $shortcut.Arguments = $shortcuts[$name]
-            $shortcut.WorkingDirectory = $Root
-            $shortcut.Description = $marker
-            if ([IO.File]::Exists($icon)) { $shortcut.IconLocation = $icon + ',0' }
-            $shortcut.Save()
+            [IO.File]::Copy($backup, $staged)
             Move-CodexStartupFile $staged $path
+            [IO.File]::Delete($backup)
         } finally {
             if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) }
         }
+    } elseif ([IO.File]::Exists($path)) {
+        [IO.File]::Delete($path)
     }
 }
 
@@ -66,18 +139,40 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($PSVersionTable.PSEdition -ne 'Desktop') {
     $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    & $powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath
+    $forward = if ($Restore) { @('-Restore') } else { @() }
+    $modulePath = $env:PSModulePath
+    try {
+        $env:PSModulePath = $null
+        & $powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @forward
+    } finally {
+        $env:PSModulePath = $modulePath
+    }
     exit $LASTEXITCODE
 }
 
-$package = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
-if (-not $package -or $package.SignatureKind -ne 'Store') {
-    throw 'Install the official ChatGPT desktop app from the Microsoft Store first.'
+$desktop = [Environment]::GetFolderPath('Desktop')
+$backupDirectory = Join-Path $env:LOCALAPPDATA 'CodexStartupWindows\desktop-shortcut'
+$mutex = [Threading.Mutex]::new($false, 'Local\CodexStartupWindowsLauncher')
+$locked = $false
+try {
+    try { $locked = $mutex.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'ChatGPT is starting. Wait a moment and run this command again.' }
+    if ($Restore) {
+        Restore-CodexStartupShortcut $desktop $backupDirectory
+        Write-Output 'ChatGPT desktop shortcut restore finished.'
+        return
+    }
+    $package = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
+    if (-not $package -or $package.SignatureKind -ne 'Store') {
+        throw 'Install the official ChatGPT desktop app from the Microsoft Store first.'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'windows\launch.ps1') -PathType Leaf)) {
+        throw 'windows\launch.ps1 is missing. Run the installer from the extracted project folder.'
+    }
+    Build-CodexStartupLauncher $PSScriptRoot | Out-Null
+    Install-CodexStartupShortcut $PSScriptRoot $desktop $package $backupDirectory
+    Write-Output 'Installed. To see the startup animation, fully quit ChatGPT and use the ChatGPT desktop shortcut.'
+} finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
 }
-if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'windows\launch.ps1') -PathType Leaf)) {
-    throw 'windows\launch.ps1 is missing. Run the installer from the extracted project folder.'
-}
-
-Build-CodexStartupLauncher $PSScriptRoot | Out-Null
-Install-CodexStartupShortcuts $PSScriptRoot ([Environment]::GetFolderPath('Desktop'))
-Write-Output 'Installed Codex Animation and Codex Image Settings on the Desktop.'

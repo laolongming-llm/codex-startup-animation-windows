@@ -32,6 +32,8 @@ internal static class Launcher
                 CreateNoWindow = true
             };
 
+            // Select the Windows PowerShell module paths even when launched from PowerShell 7.
+            startup.EnvironmentVariables.Remove("PSModulePath");
             using (Process.Start(startup)) { }
             return 0;
         }
