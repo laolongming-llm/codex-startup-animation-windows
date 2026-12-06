@@ -7,6 +7,13 @@ export function installRenderer(
   localizeCaptionInset,
 ) {
   if (window.top !== window) return { installed: false, reason: 'child-frame' };
+  function readWithDeadline(read, timeout = 2500) {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('Startup settings read timed out')), timeout);
+    });
+    return Promise.race([read, deadline]).finally(() => clearTimeout(timer));
+  }
   async function readImages() {
     const reader = document.createElement('iframe');
     reader.hidden = true;
@@ -14,7 +21,7 @@ export function installRenderer(
     reader.setAttribute('aria-hidden', 'true');
     document.body.appendChild(reader);
     try {
-      return await mount(reader.contentWindow, true);
+      return await readWithDeadline(mount(reader.contentWindow, true), 4500);
     } finally {
       reader.remove();
     }
@@ -208,7 +215,7 @@ export function installRenderer(
   async function syncPreference() {
     if (disposed || startupSwitch.disabled || savingStartupChoice) return;
     try {
-      const enabled = await startupPreference();
+      const enabled = await readWithDeadline(startupPreference());
       if (!disposed && !startupSwitch.disabled && !savingStartupChoice) {
         startupEnabled = enabled;
         updateSwitch();
@@ -342,8 +349,7 @@ export function installRenderer(
   function armWatchdog() {
     clearTimeout(watchdog);
     watchdog = setTimeout(() => {
-      phase = 'timeout';
-      removeOverlay();
+      finishPlayback(true, movie?.quality('startup-timeout') ?? null);
     }, 25000);
   }
   function dispose() {
@@ -395,8 +401,16 @@ export function installRenderer(
     const strength = Number.isFinite(data.strength) ? Math.max(0, Math.min(75, data.strength)) : 42;
     const bundled = Boolean(payload.wallpaperMovie) && data.image === payload.assets.artwork;
     const playVideo = bundled && strength > 0 && !reducedMotion.matches && !videoFailed;
+    const customGif = /^data:image\/gif;/i.test(data.image);
+    const still = /^data:image\/png;base64,/i.test(data.poster || '')
+      ? data.poster
+      : payload.assets.poster;
     const image =
-      bundled && (playVideo || reducedMotion.matches) ? payload.assets.poster : data.image;
+      reducedMotion.matches && (bundled || customGif)
+        ? still
+        : bundled && playVideo
+          ? payload.assets.poster
+          : data.image;
     if (!playVideo) removeWallpaperVideo();
     // Large data URLs exceed CSS custom-property token limits in Chromium.
     // A short local Blob URL also avoids copying megabytes into each style value.
@@ -405,11 +419,18 @@ export function installRenderer(
         mime = image.slice(5, image.indexOf(';'));
       const encoded = image.slice(comma + 1);
       let bytes;
-      if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(encoded);
-      else {
-        const binary = atob(encoded);
-        bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      try {
+        if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(encoded);
+        else {
+          const binary = atob(encoded);
+          bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        }
+      } catch {
+        // A broken local image must not block the main window or alter saved settings.
+        const alreadyDefault = data.image === payload.assets.artwork && !data.poster;
+        background({ image: payload.assets.artwork, strength: alreadyDefault ? 0 : strength });
+        return;
       }
       const previous = wallpaperURL;
       wallpaperURL = URL.createObjectURL(new Blob([bytes], { type: mime }));
@@ -470,12 +491,29 @@ export function installRenderer(
       revealPoster();
       deferAnimatedWallpaper();
     } else revealBackground();
+    ready = true;
     completed = true;
     skipped = wasSkipped;
     phase = 'complete';
     movieMetrics = metrics;
     removeOverlay();
     watchResponsiveStyles();
+    if (wasSkipped && !requestedBackground) {
+      // Escape can arrive before the iframe finishes loading stored settings.
+      readImages()
+        .catch(() => ({}))
+        .then((images) => {
+          if (!disposed && !frame && completed && !requestedBackground)
+            background(savedBackground(images));
+        });
+    }
+  }
+  function savedBackground(images) {
+    return {
+      image: images.artwork || payload.assets.artwork,
+      poster: images.artworkPoster,
+      strength: images.wallpaperStrength ?? 42,
+    };
   }
   function defaultPicturesAndText(images) {
     return (
@@ -549,22 +587,8 @@ export function installRenderer(
           win.AEMEATH_EXTERNAL = true;
           win.AEMEATH_ASSETS = payload.assets;
           win.AEMEATH_OPEN_SETTINGS = settingsRequested;
-          let onTop = false,
-            nextHitTest = 0;
-          win.AEMEATH_WINDOW_ACTIVE = () => {
-            if (document.hidden || !document.hasFocus()) {
-              nextHitTest = 0;
-              return false;
-            }
-            const now = performance.now();
-            if (now >= nextHitTest) {
-              onTop =
-                document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2) ===
-                current;
-              nextHitTest = now + 250;
-            }
-            return onTop;
-          };
+          win.AEMEATH_WINDOW_ACTIVE = () => !document.hidden;
+          win.addEventListener('keydown', skipPreparing, true);
           // The function is compiled in the parent realm. A closure-bound bridge
           // preserves frame identity without weakening postMessage source checks.
           win.AEMEATH_SEND = (data) => message({ source: win, data });
@@ -575,14 +599,18 @@ export function installRenderer(
             movie = null;
             ready = false;
             phase = settingsRequested ? 'settings' : 'loading';
-            armWatchdog();
             doc.documentElement.innerHTML = payload.html;
             useEmbeddedStyles();
             doc.body.setAttribute('data-aemeath-preparing', '');
             win.AEMEATH_OPEN_SETTINGS = settingsRequested;
             canvasMounted = true;
-            mount(win);
-            current.focus();
+            try {
+              mount(win);
+              current.focus();
+            } catch (error) {
+              console.error('Aemeath extension:', error.message);
+              finishPlayback(true);
+            }
           };
           openFrameSettings = () => {
             settingsRequested = true;
@@ -598,13 +626,10 @@ export function installRenderer(
             ratio <= 2.08 &&
             !win.matchMedia('(prefers-reduced-motion: reduce)').matches
           ) {
-            const images = await mount(win, true).catch(() => null);
+            const images = await readWithDeadline(mount(win, true), 4500).catch(() => null);
             if (frame !== current || disposed || canvasMounted) return;
             if (!settingsRequested && images && defaultPicturesAndText(images)) {
-              pendingBackground = {
-                image: payload.assets.artwork,
-                strength: images.wallpaperStrength ?? 42,
-              };
+              pendingBackground = savedBackground(images);
               movie = playMovie(win, payload.movie, {
                 active: win.AEMEATH_WINDOW_ACTIVE,
                 hostReady: hostReadyForMovie,
@@ -612,7 +637,6 @@ export function installRenderer(
                 ready: () => {
                   ready = true;
                   phase = 'playing';
-                  clearTimeout(watchdog);
                 },
                 reveal: () => {
                   revealPoster();
@@ -630,9 +654,9 @@ export function installRenderer(
           }
           mountCanvas();
         } catch (error) {
-          phase = 'failed';
+          if (frame !== current || disposed) return;
           console.error('Aemeath extension:', error.message);
-          removeOverlay();
+          finishPlayback(true);
         }
       },
       { once: true },
@@ -650,13 +674,11 @@ export function installRenderer(
       frame.contentDocument?.body.removeAttribute('data-aemeath-preparing');
       ready = true;
       phase = 'playing';
-      clearTimeout(watchdog);
     }
     if (data.action === 'reveal') revealBackground();
     if (data.action === 'complete') finishPlayback(data.skipped === true);
     if (data.action === 'assetError') {
-      phase = 'failed';
-      removeOverlay();
+      finishPlayback(true);
     }
     if (data.action === 'settings-open') {
       phase = 'settings';
@@ -664,10 +686,19 @@ export function installRenderer(
     }
     if (data.action === 'settings-close') {
       phase = 'playing';
+      armWatchdog();
     }
     if (data.action === 'restore') dispose();
   }
+  function skipPreparing(event) {
+    if (event.key !== 'Escape' || !frame || ready || settingsRequested) return false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    finishPlayback(true);
+    return true;
+  }
   function keyboard(event) {
+    if (skipPreparing(event)) return;
     if ((event.metaKey || event.ctrlKey) && event.altKey && event.code === 'KeyB') {
       event.preventDefault();
       show(true);
@@ -699,7 +730,7 @@ export function installRenderer(
   async function start() {
     if (!style.isConnected) document.head.appendChild(style);
     try {
-      startupEnabled = await startupPreference();
+      startupEnabled = await readWithDeadline(startupPreference());
     } catch {
       startupEnabled = previousStartupChoice();
     }
@@ -715,10 +746,7 @@ export function installRenderer(
     // Disabled at launch: restore the wallpaper without ever mounting the intro.
     const images = await readImages().catch(() => ({}));
     if (disposed || frame || completed) return;
-    background({
-      image: images.artwork || payload.assets.artwork,
-      strength: images.wallpaperStrength ?? 42,
-    });
+    background(savedBackground(images));
     ready = true;
     completed = true;
     skipped = true;

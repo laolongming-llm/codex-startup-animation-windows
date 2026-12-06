@@ -52,6 +52,37 @@
       };
     });
   }
+  function fitImage(img,kind){
+    const canvas=document.createElement('canvas');canvas.width=kind==='avatar'?512:1536;canvas.height=kind==='avatar'?512:1024;
+    const ctx=canvas.getContext('2d');ctx.fillStyle='#08060d';ctx.fillRect(0,0,canvas.width,canvas.height);
+    const scale=Math.max(canvas.width/img.naturalWidth,canvas.height/img.naturalHeight);
+    const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
+    ctx.drawImage(img,(canvas.width-w)/2,(canvas.height-h)/2,w,h);
+    return canvas;
+  }
+  function withReadDeadline(promise,milliseconds){
+    let timer;
+    const deadline=new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(new Error('读取图片设置超时')),milliseconds);
+    });
+    return Promise.race([promise,deadline]).finally(()=>clearTimeout(timer));
+  }
+  async function loadImages(){
+    const images=await withReadDeadline(database('read'),2400);
+    if(!images||typeof images!=='object'||Array.isArray(images))return {};
+    if(typeof images.artwork!=='string'||!images.artwork.startsWith('data:image/gif;base64,')||
+      (typeof images.artworkPoster==='string'&&images.artworkPoster.startsWith('data:image/png;base64,')))return images;
+    // Existing records saved the animated GIF, but discarded the first-frame PNG.
+    // Prepare a poster in memory without rewriting the user's saved settings.
+    async function makePoster(){
+      const image=new Image();
+      image.src=images.artwork;
+      await image.decode();
+      return fitImage(image,'artwork').toDataURL('image/png');
+    }
+    try{return {...images,artworkPoster:await withReadDeadline(makePoster(),1500)};}
+    catch{return images;}
+  }
   async function importImage(file,kind){
     // Raised from 30MB so Proteus-upscaled artwork GIFs (~40MB+) can import.
     if(file.size>80*1024*1024)throw new Error('请选择小于 80 MB 的图片。');
@@ -60,11 +91,7 @@
     const url=URL.createObjectURL(file),img=new Image();
     try{
       img.src=url;await img.decode();
-      const canvas=document.createElement('canvas');canvas.width=kind==='avatar'?512:1536;canvas.height=kind==='avatar'?512:1024;
-      const ctx=canvas.getContext('2d');ctx.fillStyle='#08060d';ctx.fillRect(0,0,canvas.width,canvas.height);
-      const scale=Math.max(canvas.width/img.naturalWidth,canvas.height/img.naturalHeight);
-      const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
-      ctx.drawImage(img,(canvas.width-w)/2,(canvas.height-h)/2,w,h);
+      const canvas=fitImage(img,kind);
       const image=canvas.toDataURL('image/png');
       if(kind==='avatar')return {avatar:image};
       const small=document.createElement('canvas');small.width=768;small.height=512;
@@ -75,9 +102,9 @@
       const artwork=animated?await new Promise((resolve,reject)=>{
         const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(file);
       }):image;
-      return {artwork,contours};
+      return {artwork,contours,artworkPoster:animated?image:null};
     }catch(error){throw new Error(error.message||'图片无法读取，请换一张图片。');}
     finally{URL.revokeObjectURL(url);}
   }
-  scope.imageSettings={load:()=>database('read'),save:images=>database('write',images),importImage};
+  scope.imageSettings={load:loadImages,save:images=>database('write',images),importImage};
 })(typeof window==='undefined'?{}:window);

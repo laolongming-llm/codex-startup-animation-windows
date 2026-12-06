@@ -26,6 +26,24 @@ function Build-CodexStartupLauncher([string]$Root) {
     return $target
 }
 
+function Assert-CodexStartupInstallFiles([string]$Root) {
+    $required = @(
+        'windows\Launcher.cs', 'windows\Activation.cs', 'windows\launch.ps1', 'windows\verify-port.ps1',
+        'extension\windows.mjs', 'extension\cdp.mjs', 'extension\payload.mjs', 'extension\renderer.mjs',
+        'extension\opening-movie.mjs', 'extension\window-sizing.mjs', 'extension\responsive-rules.json',
+        'extension\wallpaper.css', 'index.html', 'style.css', 'image-settings.js', 'animation.js',
+        'assets\avatar.jpg', 'assets\artwork.jpg', 'assets\artwork.webp', 'assets\contours.js',
+        'assets\startup.mp4', 'assets\wallpaper.mp4'
+    )
+    $missing = foreach ($relative in $required) {
+        $file = Get-Item -LiteralPath (Join-Path $Root $relative) -ErrorAction SilentlyContinue
+        if ($null -eq $file -or $file.PSIsContainer -or $file.Length -eq 0) { $relative }
+    }
+    if ($missing) {
+        throw ('The startup animation folder is incomplete. Extract the whole archive and run install.cmd again. Missing: ' + ($missing -join ', '))
+    }
+}
+
 function Test-CodexManagedShortcut($Shortcut) {
     return $Shortcut.Description -eq 'Codex Startup Animation for Windows (ChatGPT)' -and
         [IO.Path]::GetFileName($Shortcut.TargetPath) -eq 'CodexStartup.exe' -and
@@ -120,6 +138,11 @@ function Restore-CodexStartupShortcut([string]$Desktop, [string]$BackupDirectory
     if ([IO.File]::Exists($path)) {
         $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
         if (-not (Test-CodexManagedShortcut $shortcut)) { return }
+    } elseif ([IO.File]::Exists((Join-Path $Desktop 'ChatGPT.url'))) {
+        if ([IO.File]::Exists($backup)) {
+            Write-Warning 'The ChatGPT Internet shortcut was kept. Rename it before restoring the saved desktop shortcut.'
+        }
+        return
     }
     if ([IO.File]::Exists($backup)) {
         $staged = Join-Path $Desktop ('.codex-restore-' + [Guid]::NewGuid().ToString('N') + '.lnk')
@@ -166,9 +189,7 @@ try {
     if (-not $package -or $package.SignatureKind -ne 'Store') {
         throw 'Install the official ChatGPT desktop app from the Microsoft Store first.'
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'windows\launch.ps1') -PathType Leaf)) {
-        throw 'windows\launch.ps1 is missing. Run the installer from the extracted project folder.'
-    }
+    Assert-CodexStartupInstallFiles $PSScriptRoot
     Build-CodexStartupLauncher $PSScriptRoot | Out-Null
     Install-CodexStartupShortcut $PSScriptRoot $desktop $package $backupDirectory
     Write-Output 'Installed. To see the startup animation, fully quit ChatGPT and use the ChatGPT desktop shortcut.'

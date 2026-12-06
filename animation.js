@@ -2,7 +2,8 @@
   'use strict';
   const $ = (selector) => document.querySelector(selector);
   const duration = 14000;
-  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const reduced = motionPreference.matches;
   const embedded = window.parent !== window && Boolean(window.AEMEATH_EXTERNAL);
   const assets = window.AEMEATH_ASSETS || {
     artwork: 'assets/artwork.jpg',
@@ -377,7 +378,7 @@
       event.target.tagName !== 'BUTTON'
     ) {
       event.preventDefault();
-      pause.click();
+      if (!embedded) pause.click();
     }
   });
   document.addEventListener('visibilitychange', () => {
@@ -438,9 +439,16 @@
     typeof images[field.key] === 'string'
       ? images[field.key].slice(0, field.limit)
       : field.fallback;
+  function displayedArtwork(images) {
+    const artwork = images.artwork || assets.artwork;
+    if (!motionPreference.matches) return artwork;
+    if (!images.artwork) return assets.poster || artwork;
+    if (!artwork.startsWith('data:image/gif;')) return artwork;
+    return images.artworkPoster || assets.poster || assets.artwork;
+  }
   function thumbnails() {
     $('#avatar-preview').src = pendingImages.avatar || assets.avatar;
-    $('#artwork-preview').src = pendingImages.artwork || assets.artwork;
+    $('#artwork-preview').src = displayedArtwork(pendingImages);
     $('#wallpaper-strength').value = String(pendingImages.wallpaperStrength ?? 42);
     $('#wallpaper-value').textContent = $('#wallpaper-strength').value + '%';
     for (const field of textFields) $(field.input).value = textValue(pendingImages, field);
@@ -461,7 +469,7 @@
     settings.querySelectorAll('input,button').forEach((node) => (node.disabled = value));
   }
   async function applyImages(images) {
-    art.src = images.artwork || assets.artwork;
+    art.src = displayedArtwork(images);
     avatarImage.src = images.avatar || assets.avatar;
     await Promise.all([art.decode(), avatarImage.decode()]);
     const paths = preparePaths(images.contours || window.CONTOUR_PATHS || []);
@@ -475,7 +483,11 @@
       0,
     );
     bootTitle.classList.toggle('long-title', titleWidth > 6);
-    send('background', { image: art.src, strength: images.wallpaperStrength ?? 42 });
+    send('background', {
+      image: images.artwork || assets.artwork,
+      poster: images.artworkPoster,
+      strength: images.wallpaperStrength ?? 42,
+    });
   }
   for (const field of textFields)
     $(field.input).addEventListener('input', (event) => {

@@ -7,8 +7,7 @@ export function playOpeningMovie(win, source, callbacks) {
   const shell = doc.createElement('div');
   const skip = doc.createElement('button');
   let stopped = false,
-    playing = false,
-    pausedByUser = false,
+    attempted = false,
     started = false,
     revealed = false;
   let raf = 0,
@@ -21,7 +20,8 @@ export function playOpeningMovie(win, source, callbacks) {
   let mediaReady = false,
     hasPresented = false,
     lastTime = 0,
-    advancedAt = 0;
+    advancedAt = 0,
+    retryAt = 0;
   let lastLongFrameEnd = 0;
   let shellReady = false,
     nextShellCheck = 0;
@@ -29,7 +29,8 @@ export function playOpeningMovie(win, source, callbacks) {
   const host = win.parent;
   const hostOrigin = host.performance.timeOrigin;
   let longFrameObserver;
-  const prepareTimeout = win.setTimeout(() => fail(), 5000);
+  const prepareTimeout = win.setTimeout(() => fail('media-not-ready'), 5000);
+  const progressTimer = win.setInterval(checkProgress, 250);
 
   // Observe only timing data from the host renderer. A blocked callback can
   // cover several composited video frames without meaning the picture froze.
@@ -65,7 +66,7 @@ export function playOpeningMovie(win, source, callbacks) {
   shell.append(video, skip);
   doc.body.appendChild(shell);
 
-  function quality() {
+  function quality(interruption = null) {
     const record = video.getVideoPlaybackQuality?.();
     return {
       mode: 'video',
@@ -76,6 +77,7 @@ export function playOpeningMovie(win, source, callbacks) {
       presentedFrames: lastPresented?.presentedFrames ?? null,
       totalFrames: record?.totalVideoFrames ?? null,
       droppedFrames: record?.droppedVideoFrames ?? null,
+      interruption,
     };
   }
   function scheduleFrame() {
@@ -91,39 +93,66 @@ export function playOpeningMovie(win, source, callbacks) {
     if (stopped) return;
     stopped = true;
     win.clearTimeout(prepareTimeout);
+    win.clearInterval(progressTimer);
     win.cancelAnimationFrame(raf);
     longFrameObserver?.disconnect();
     if (videoFramesCallback) video.cancelVideoFrameCallback?.(videoFramesCallback);
     win.removeEventListener('keydown', keyboard, true);
-    doc.removeEventListener('visibilitychange', visibility);
+    doc.removeEventListener('visibilitychange', checkProgress);
     video.pause();
     video.removeAttribute('src');
     video.load();
     shell.remove();
   }
-  function fail() {
-    if (!stopped) {
-      dispose();
-      callbacks.fallback();
-    }
-  }
-  function finish(skipped) {
+  function fail(reason) {
     if (stopped) return;
-    const playback = quality();
+    // After the opening has started, hand off to the app rather than restarting it.
+    if (started || video.currentTime > 0) {
+      finish(true, reason);
+      return;
+    }
+    dispose();
+    callbacks.fallback();
+  }
+  function finish(skipped, interruption = null) {
+    if (stopped) return;
+    const playback = quality(interruption);
     dispose();
     callbacks.finish(skipped, playback);
   }
-  function pause() {
-    if (!playing && !playPending) return;
-    playing = false;
-    previous = 0;
-    stableSince = 0;
-    lastPresented = null;
-    advancedAt = 0;
-    video.pause();
+  function checkProgress() {
+    if (stopped || !attempted) return;
+    if (video.ended) {
+      finish(false);
+      return;
+    }
+    const now = win.performance.now(),
+      time = video.currentTime;
+    if (time > lastTime) {
+      lastTime = time;
+      advancedAt = now;
+    } else if (now - advancedAt >= 2500) fail('no-media-progress');
   }
-  function visibility() {
-    if (doc.hidden) pause();
+  function requestPlayback(now) {
+    if (playPending) return;
+    if (!attempted) {
+      attempted = true;
+      advancedAt = now;
+      lastTime = video.currentTime;
+    }
+    retryAt = now + 250;
+    playPending = true;
+    video.play().then(
+      () => {
+        playPending = false;
+        if (stopped || video.paused) return;
+        started = true;
+      },
+      (error) => {
+        playPending = false;
+        if (!stopped && error.name !== 'AbortError') fail('playback-error');
+      },
+    );
   }
   function keyboard(event) {
     if (event.key === 'Escape') {
@@ -131,11 +160,7 @@ export function playOpeningMovie(win, source, callbacks) {
       finish(true);
       return;
     }
-    if (event.code === 'Space' && event.target !== skip) {
-      event.preventDefault();
-      pausedByUser = !pausedByUser;
-      if (pausedByUser) pause();
-    }
+    if (event.code === 'Space' && event.target !== skip) event.preventDefault();
     if ((event.metaKey || event.ctrlKey) && event.altKey && event.code === 'KeyB') {
       event.preventDefault();
       callbacks.settings();
@@ -143,51 +168,27 @@ export function playOpeningMovie(win, source, callbacks) {
   }
   function tick(now) {
     if (stopped) return;
-    if (!pausedByUser && callbacks.active()) {
-      if (mediaReady) activeSince ||= now;
-      if (!previous || now - previous > 38) stableSince = now;
-      previous = now;
-      if (!started && !shellReady && now >= nextShellCheck) {
-        shellReady = callbacks.hostReady?.() !== false;
-        nextShellCheck = now + 150;
-      }
-      const wait = activeSince ? now - activeSince : 0;
-      const quiet =
-        shellReady && now - stableSince >= 640 && localOrigin + now - lastLongFrameEnd >= 640;
-      if (mediaReady && !playing && !playPending && (started || quiet || wait >= 5200)) {
-        playPending = true;
-        video
-          .play()
-          .then(() => {
-            playPending = false;
-            if (stopped) return;
-            if (video.paused) return;
-            started = true;
-            playing = true;
-          })
-          .catch((error) => {
-            playPending = false;
-            if (!stopped && error.name !== 'AbortError') fail();
-          });
-      }
-      if (mediaReady && !started && wait > 8500) {
-        fail();
-        return;
-      }
-      if (playing) {
-        if (video.currentTime > lastTime || !advancedAt) {
-          lastTime = video.currentTime;
-          advancedAt = now;
+    if (!attempted) {
+      if (callbacks.active()) {
+        if (mediaReady) activeSince ||= now;
+        if (!previous || now - previous > 38) stableSince = now;
+        previous = now;
+        if (!shellReady && now >= nextShellCheck) {
+          shellReady = callbacks.hostReady?.() !== false;
+          nextShellCheck = now + 150;
         }
-        if (now - advancedAt > 2500 && !video.ended) {
-          fail();
-          return;
+        const wait = activeSince ? now - activeSince : 0;
+        const quiet =
+          shellReady && now - stableSince >= 640 && localOrigin + now - lastLongFrameEnd >= 640;
+        if (mediaReady && (quiet || wait >= 5200)) {
+          requestPlayback(now);
         }
+      } else {
+        previous = 0;
+        activeSince = 0;
       }
-    } else {
-      pause();
-      previous = 0;
-      activeSince = 0;
+    } else if (video.paused && !video.ended && !doc.hidden && now >= retryAt) {
+      requestPlayback(now);
     }
     const remaining = video.duration - video.currentTime;
     if (started && remaining < 0.9) {
@@ -200,13 +201,13 @@ export function playOpeningMovie(win, source, callbacks) {
     raf = win.requestAnimationFrame(tick);
   }
 
-  video.addEventListener('error', fail, { once: true });
+  video.addEventListener('error', () => fail('media-error'), { once: true });
   video.addEventListener(
     'loadeddata',
     () => {
       if (stopped) return;
       if (!Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 30) {
-        fail();
+        fail('invalid-duration');
         return;
       }
       win.clearTimeout(prepareTimeout);
@@ -219,23 +220,9 @@ export function playOpeningMovie(win, source, callbacks) {
     { once: true },
   );
   video.addEventListener('ended', () => finish(false), { once: true });
-  video.addEventListener('stalled', () => {
-    if (!mediaReady || !started) return;
-    const t = video.currentTime;
-    win.setTimeout(() => {
-      if (
-        !stopped &&
-        !pausedByUser &&
-        callbacks.active() &&
-        !video.paused &&
-        video.currentTime === t
-      )
-        fail();
-    }, 2000);
-  });
   skip.addEventListener('click', () => finish(true));
   win.addEventListener('keydown', keyboard, true);
-  doc.addEventListener('visibilitychange', visibility);
+  doc.addEventListener('visibilitychange', checkProgress);
   video.src = source;
   scheduleFrame();
   raf = win.requestAnimationFrame(tick);
