@@ -1,6 +1,6 @@
 # Codex Startup Animation for Windows
 
-为 Microsoft Store 版 ChatGPT / Codex 添加红瞳启动动画和应用内循环壁纸。开场默认显示「你好，leon」。动画约 14 秒，可按 Esc 跳过。项目由社区维护，需另行安装官方应用。
+为 Microsoft Store 版 ChatGPT / Codex 添加红瞳启动动画和应用内循环壁纸。开场默认显示「你好，海盐妮」。动画约 14 秒，可按 Esc 跳过。项目由社区维护，需另行安装官方应用。
 
 ## 安装
 
